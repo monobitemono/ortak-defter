@@ -59,6 +59,7 @@
     const email = read('settings')?.account?.email;
     if (email) q.set('login_hint', email);
     if (silent) q.set('prompt', 'none');
+    else q.set('prompt', 'select_account'); // telefonda birden çok Google hesabı varsa hangisiyle girileceğini sor
     location.assign('https://accounts.google.com/o/oauth2/v2/auth?' + q);
   }
   // Google'dan dönüşte adres çubuğundaki #access_token=… bilgisini al

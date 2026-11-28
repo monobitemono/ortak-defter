@@ -1,5 +1,5 @@
 // Ortak Defter — çevrimdışı açılabilsin diye uygulama dosyalarını önbelleğe alır
-const CACHE = 'ortak-defter-v12';
+const CACHE = 'ortak-defter-v1795873982';
 const SHELL = [
   './', './index.html', './app.css', './fonts.css', './config.js', './chrome-shim.js',
   './js/web.js', './js/app.js', './js/model.js', './js/drive.js', './js/sync.js',
