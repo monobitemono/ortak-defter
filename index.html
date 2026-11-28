@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Ortak Defter</title>
+  <link rel="icon" href="icons/icon32.png">
+  <link rel="stylesheet" href="fonts.css">
+  <meta name="theme-color" content="#f6f1e8" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#1d1a17" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Defter">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body class="mode-mobile">
+  <div id="app">
+    <header class="top">
+      <div class="hero only-tab">
+        <div class="clock" id="clock">--:--</div>
+        <div class="hello">
+          <div id="greeting" class="greeting"></div>
+          <div id="today" class="today"></div>
+        </div>
+        <form id="search" class="search" autocomplete="off">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input id="searchInput" data-key="search" type="search" placeholder="Google’da ara…" aria-label="Google’da ara">
+        </form>
+      </div>
+
+      <div class="bar">
+        <button id="nbBtn" class="nb-btn" title="Defter değiştir">
+          <span class="nb-logo" aria-hidden="true"></span>
+          <span id="nbName">Defterim</span>
+          <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+        <span id="sync" class="sync" role="status"></span>
+        <button id="newBtn" class="new-btn" hidden title="Diğerlerinin eklediği, henüz görmediğin maddeler. Hepsini görüldü saymak için tıkla."></button>
+        <span class="spacer"></span>
+        <button id="sendBtn" class="icon-btn" title="Defteri gönder: listeleri seç, WhatsApp’a gönder ya da kopyala">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 20.5 5 16a8.5 8.5 0 1 1 3.2 3.1z"/><path d="M9 9.2c.3 1.6 2.1 3.6 3.9 4.3l1.2-1.1 2 1-.4 1.4c-3.2.4-7.3-3.2-7.4-6.4L9.6 8l1 2z" fill="currentColor" stroke="none"/></svg>
+        </button>
+        <button id="openPanel" class="icon-btn hide-panel hide-window hide-mobile" title="Yan panelde aç (Alt+Shift+S)">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
+        </button>
+        <button id="openWindow" class="icon-btn hide-window hide-mobile" title="Ayrı pencerede aç">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4 11 13"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>
+        </button>
+        <button id="openSettings" class="icon-btn" title="Ayarlar, paylaşım, WhatsApp">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="banner"></div>
+
+    <nav class="filters" id="filters" aria-label="Filtre"></nav>
+
+    <div id="bugun"></div>
+    <main id="lists" class="lists"></main>
+  </div>
+
+  <dialog id="settings" class="sheet" aria-label="Ayarlar"></dialog>
+  <div id="popover" class="popover" hidden></div>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <script src="config.js"></script>
+  <script src="chrome-shim.js"></script>
+  <script type="module" src="js/web.js"></script>
+</body>
+</html>
