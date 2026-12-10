@@ -158,4 +158,37 @@ export async function removeMember(id, permissionId) {
   return call(`/files/${id}/permissions/${permissionId}`, { method: 'DELETE' });
 }
 
+// ---------- Fotoğraflar ----------
+export async function createFolder(name) {
+  return call('/files?fields=id', {
+    method: 'POST',
+    body: JSON.stringify({ name, mimeType: 'application/vnd.google-apps.folder', appProperties: { ortakDefter: 'foto' } }),
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+export async function uploadImage(blob, name, folderId) {
+  const boundary = 'odi' + Math.random().toString(36).slice(2);
+  const meta = { name, mimeType: blob.type || 'image/jpeg', ...(folderId ? { parents: [folderId] } : {}) };
+  const body = new Blob([
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n`,
+    `--${boundary}\r\nContent-Type: ${meta.mimeType}\r\n\r\n`, blob, `\r\n--${boundary}--`,
+  ]);
+  return call('/files?uploadType=multipart&fields=id', {
+    base: UPLOAD, method: 'POST', body,
+    headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
+  });
+}
+
+export async function downloadBlob(id) {
+  const res = await call(`/files/${id}?alt=media`, { raw: true });
+  return res.blob();
+}
+
+export async function trashFile(id) {
+  return call(`/files/${id}?fields=id`, {
+    method: 'PATCH', body: JSON.stringify({ trashed: true }), headers: { 'Content-Type': 'application/json' },
+  });
+}
+
 export const driveLink = (id) => `https://drive.google.com/file/d/${id}/view`;

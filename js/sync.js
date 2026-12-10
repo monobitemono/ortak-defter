@@ -76,31 +76,25 @@ async function doSync() {
       await setSettings({ activeId: id });
     }
 
-    const info = notebooks.find((n) => n.id === id);
-    let remote = await drive.download(id);
-    if (remote && remote.app !== APP_ID) remote = null;
-
-    const local = (await getNotebook(id)) || emptyNotebook(info?.name || '');
-    const merged = mergeNotebooks(local, remote);
+    // Bütün defterleri eşitle (hepsi tek sayfada gösteriliyor)
     const link = await selfLink();
-    if (link) setLink(merged, link.key, link.url);
-    setPerson(merged, s.account.email, s.account.name); // defteri kullananlar listesi (Kim yapacak?)
-    if (!merged.meta.name) merged.meta.name = info?.name || 'Defter';
-
-    if ((!remote || !sameNotebook(merged, remote)) && info?.canEdit !== false) {
-      await drive.upload(id, merged);
+    let again = false;
+    const reachable = [];
+    for (const info of notebooks) {
+      try {
+        if (await syncOne(info, s, link)) again = true;
+        reachable.push(info);
+      } catch (e) {
+        if ((e.status === 404 || e.status === 403) && info.id !== id) continue; // erişim kalkmış defter
+        throw e;
+      }
     }
 
-    // Ağ işlemleri sırasında kullanıcı yazmış olabilir: onu da kat
-    const latest = (await getNotebook(id)) || emptyNotebook();
-    const final = mergeNotebooks(latest, merged);
-    if (!sameNotebook(final, latest)) await saveNotebook(id, final);
-
     await setSettings({
-      notebooks, lastSync: now(), syncState: 'ok',
+      notebooks: reachable, lastSync: now(), syncState: 'ok',
       syncError: lost ? 'Önceki deftere artık erişimin yok; kendi defterine geçildi.' : '',
     });
-    return { ok: true, again: !sameNotebook(final, merged) };
+    return { ok: true, again };
   } catch (e) {
     const offline = e instanceof TypeError; // fetch ağ hatası
     await setSettings({
@@ -109,6 +103,28 @@ async function doSync() {
     });
     return { ok: false, error: e };
   }
+}
+
+async function syncOne(info, s, link) {
+  const id = info.id;
+  let remote = await drive.download(id);
+  if (remote && remote.app !== APP_ID) remote = null;
+
+  const local = (await getNotebook(id)) || emptyNotebook(info?.name || '');
+  const merged = mergeNotebooks(local, remote);
+  if (link) setLink(merged, link.key, link.url);
+  setPerson(merged, s.account.email, s.account.name); // defteri kullananlar listesi (Kim yapacak?)
+  if (!merged.meta.name) merged.meta.name = info?.name || 'Defter';
+
+  if ((!remote || !sameNotebook(merged, remote)) && info?.canEdit !== false) {
+    await drive.upload(id, merged);
+  }
+
+  // Ağ işlemleri sırasında kullanıcı yazmış olabilir: onu da kat
+  const latest = (await getNotebook(id)) || emptyNotebook();
+  const final = mergeNotebooks(latest, merged);
+  if (!sameNotebook(final, latest)) await saveNotebook(id, final);
+  return !sameNotebook(final, merged);
 }
 
 // Bu kopyanın adresi: telefon sürümü kendi adresini, mağazadan kurulan eklenti mağaza linkini

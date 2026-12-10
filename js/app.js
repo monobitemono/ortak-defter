@@ -50,6 +50,7 @@ const state = {
   focusAfter: null,
   windowId: null,
   pendingRender: false,
+  books: [],           // [{ id, info, nb }] — bütün defterler, tek sayfada
   members: null,       // { id, list, error }
   invite: null,        // son eklenen üye (WhatsApp daveti için)
 };
@@ -73,8 +74,24 @@ async function detectMode() {
 
 async function reload() {
   state.settings = await M.getSettings();
-  const info = activeInfo();
-  state.nb = (await M.getNotebook(state.settings.activeId)) || M.emptyNotebook(info?.name || '');
+  const s = state.settings;
+  const multi = !!s.account && s.activeId !== 'local' && s.notebooks.length > 0;
+  const ids = multi ? s.notebooks.map((n) => n.id) : [];
+  if (!ids.includes(s.activeId)) ids.unshift(s.activeId);
+  const books = [];
+  for (const id of ids) {
+    const info = s.notebooks.find((n) => n.id === id);
+    let nb = await M.getNotebook(id);
+    if (!nb && id !== s.activeId) continue; // henüz inmemiş defter
+    nb = nb || M.emptyNotebook(info?.name || '');
+    for (const l of nb.lists) Object.defineProperty(l, '_nb', { value: id, enumerable: false, configurable: true });
+    books.push({ id, info, nb });
+  }
+  // Önce kişisel (paylaşılmayan) defterler, sonra ortak olanlar
+  const rank = (b) => (!b.info ? 0 : b.info.ownedByMe && !b.info.shared ? 1 : 2);
+  books.sort((a, b) => rank(a) - rank(b));
+  state.books = books;
+  state.nb = (books.find((b) => b.id === s.activeId) || books[0]).nb;
 }
 const activeInfo = () => state.settings.notebooks.find((n) => n.id === state.settings.activeId);
 const nbName = () => state.nb?.meta?.name || activeInfo()?.name || 'Defterim';
@@ -118,6 +135,78 @@ async function saveLook(patch) {
   try { await lookArea().set({ gorunum: state.look }); } catch (_) { await chrome.storage.local.set({ gorunum: state.look }); }
 }
 try { const g = JSON.parse(localStorage.getItem('od-look')); if (g) { state.look = { ...LOOK_DEFAULT, ...g }; applyLook(state.look); } } catch (_) {}
+
+// ---------- Hava durumu (Open-Meteo: ücretsiz, anahtar istemez) ----------
+const WMO = {
+  0: ['☀️', 'Açık'], 1: ['🌤️', 'Az bulutlu'], 2: ['⛅', 'Parçalı bulutlu'], 3: ['☁️', 'Kapalı'],
+  45: ['🌫️', 'Sisli'], 48: ['🌫️', 'Kırağı ve sis'],
+  51: ['🌦️', 'Hafif çisenti'], 53: ['🌦️', 'Çisenti'], 55: ['🌧️', 'Yoğun çisenti'], 56: ['🌧️', 'Dondurucu çisenti'], 57: ['🌧️', 'Dondurucu çisenti'],
+  61: ['🌦️', 'Hafif yağmur'], 63: ['🌧️', 'Yağmurlu'], 65: ['🌧️', 'Kuvvetli yağmur'], 66: ['🌧️', 'Dondurucu yağmur'], 67: ['🌧️', 'Dondurucu yağmur'],
+  71: ['🌨️', 'Hafif kar'], 73: ['🌨️', 'Karlı'], 75: ['❄️', 'Yoğun kar'], 77: ['🌨️', 'Kar taneleri'],
+  80: ['🌦️', 'Sağanak'], 81: ['🌧️', 'Sağanak'], 82: ['⛈️', 'Şiddetli sağanak'], 85: ['🌨️', 'Kar sağanağı'], 86: ['❄️', 'Yoğun kar sağanağı'],
+  95: ['⛈️', 'Gök gürültülü'], 96: ['⛈️', 'Dolulu fırtına'], 99: ['⛈️', 'Dolulu fırtına'],
+};
+state.hava = null;
+async function loadHava() {
+  try { const r = await lookArea().get('hava'); return r.hava || null; } catch (_) { return null; }
+}
+async function saveHava(v) {
+  state.hava = v;
+  try { await lookArea().set({ hava: v }); } catch (_) {}
+  await chrome.storage.local.remove('havaCache');
+  if (dlg().open) renderSettings();
+  loadWeather(true);
+}
+async function geocode(name) {
+  const r = await fetch('https://geocoding-api.open-meteo.com/v1/search?' + new URLSearchParams({ name, count: '6', language: 'tr', format: 'json' }));
+  return (await r.json()).results || [];
+}
+async function loadWeather(force) {
+  const box = $('#weather');
+  if (!box || state.mode !== 'tab') return;
+  const H = state.hava;
+  box.hidden = false;
+  box.textContent = '';
+  if (!H) {
+    box.append(h('button', { class: 'wx-setup', onclick: () => openSettings('hava') }, '🌤️ Hava durumu için şehrini seç'));
+    return;
+  }
+  const key = `${H.lat},${H.lon}`;
+  let data = null;
+  const { havaCache } = await chrome.storage.local.get('havaCache');
+  if (!force && havaCache?.key === key && Date.now() - havaCache.at < 30 * 60_000) data = havaCache.data;
+  if (!data) {
+    try {
+      const r = await fetch('https://api.open-meteo.com/v1/forecast?' + new URLSearchParams({
+        latitude: H.lat, longitude: H.lon, timezone: 'auto', forecast_days: '4',
+        current: 'temperature_2m,apparent_temperature,weather_code,is_day,wind_speed_10m',
+        daily: 'weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max',
+      }));
+      if (!r.ok) throw new Error(r.status);
+      data = await r.json();
+      chrome.storage.local.set({ havaCache: { key, at: Date.now(), data } });
+    } catch (_) {
+      data = havaCache?.key === key ? havaCache.data : null; // eski veri varsa onu göster
+      if (!data) { box.append(h('span', { class: 'wx-err' }, '🌤️ Hava durumu alınamadı')); return; }
+    }
+  }
+  const c = data.current || {};
+  const [icon0, desc] = WMO[c.weather_code] || ['🌡️', ''];
+  const icon = c.is_day === 0 && (c.weather_code ?? 9) <= 1 ? '🌙' : icon0;
+  const d = data.daily || {};
+  const days = (d.time || []).map((t, i) => ({
+    name: i === 0 ? 'Bugün' : new Date(t + 'T12:00').toLocaleDateString('tr-TR', { weekday: 'short' }),
+    icon: (WMO[d.weather_code[i]] || ['🌡️'])[0], max: Math.round(d.temperature_2m_max[i]), min: Math.round(d.temperature_2m_min[i]),
+    rain: d.precipitation_probability_max?.[i],
+  }));
+  box.append(
+    h('div', { class: 'wx-now', title: `Hissedilen ${Math.round(c.apparent_temperature)}° · Rüzgâr ${Math.round(c.wind_speed_10m)} km/sa` },
+      h('span', { class: 'wx-icon' }, icon),
+      h('span', { class: 'wx-temp' }, `${Math.round(c.temperature_2m)}°`),
+      h('span', { class: 'wx-txt' }, h('b', null, desc), h('small', { onclick: () => openSettings('hava'), title: 'Şehri değiştir' }, `📍 ${H.name}`))),
+    h('div', { class: 'wx-days' }, days.map((x) => h('div', { class: 'wx-day', title: x.rain != null ? `Yağış olasılığı %${x.rain}` : '' },
+      h('small', null, x.name), h('span', null, x.icon), h('small', null, `${x.max}° / ${x.min}°`)))));
+}
 
 // ---------- Arka plan resmi (bu bilgisayarda saklanır) ----------
 const BG_PRESETS = [
@@ -199,14 +288,13 @@ async function saveSeen() {
   for (const [k, v] of Object.entries(state.seen.ids)) if (v < cutoff) delete state.seen.ids[k];
   await chrome.storage.local.set({ goruldu: state.seen });
 }
-function seenBase() {
-  const id = state.settings.activeId;
+function seenBase(id = state.settings.activeId) {
   if (!state.seen.base[id]) { state.seen.base[id] = Date.now(); saveSeen(); }
   return state.seen.base[id];
 }
-function isNew(r) {
+function isNew(r, nbId) {
   if (!r || !r.by || !me() || r.by === me() || state.seen.ids[r.id]) return false;
-  return M.createdAt(r) > seenBase();
+  return M.createdAt(r) > seenBase(nbId || r._nb);
 }
 function markSeen(ids) {
   ids = [].concat(ids).filter((id) => id && !state.seen.ids[id]);
@@ -218,9 +306,9 @@ function markSeen(ids) {
 }
 function newRecords() {
   const out = [];
-  for (const l of M.liveLists(state.nb)) {
+  for (const l of allLists()) {
     if (isNew(l)) out.push(l.id);
-    for (const it of M.liveItems(l)) if (isNew(it)) out.push(it.id);
+    for (const it of M.liveItems(l)) if (isNew(it, l._nb)) out.push(it.id);
   }
   return out;
 }
@@ -230,10 +318,15 @@ async function saveUi(patch) {
   await chrome.storage.local.set({ ui: state.ui });
 }
 
-async function act(fn) {
-  await M.mutate(fn);
+async function act(fn, nbId) {
+  await M.mutate(fn, nbId);
   // depo değişince onChanged → reload → render
 }
+// Liste hangi defterdeyse işlem oraya gider
+const actOn = (list, fn) => act(fn, list?._nb);
+const bookOf = (list) => state.books.find((b) => b.id === list?._nb) || state.books[0];
+const allLists = () => state.books.flatMap((b) => M.liveLists(b.nb));
+const bookName = (b) => b.nb?.meta?.name || b.info?.name || 'Defter';
 
 // ---------- Çizim ----------
 function isSticky(el) {
@@ -262,7 +355,7 @@ function render() {
       el.focus();
       try {
         if (sel && want === key) el.setSelectionRange(...sel);
-        else if (el.classList.contains('sticky') && el.tagName === 'INPUT') {
+        else if (el.classList.contains('sticky') && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && !el.classList.contains('note')) {
           if (state.selectAll) el.select(); else el.setSelectionRange(el.value.length, el.value.length);
         }
       } catch (_) {}
@@ -272,7 +365,7 @@ function render() {
 }
 
 function renderBar() {
-  $('#nbName').textContent = nbName();
+  $('#nbName').textContent = state.books.length > 1 ? 'Ortak Defter' : nbName();
   const fresh = newRecords();
   const nbtn = $('#newBtn');
   nbtn.hidden = !fresh.length;
@@ -330,7 +423,7 @@ function banner(kind, text, ...actions) {
 }
 
 function renderFilters() {
-  const lists = M.liveLists(state.nb);
+  const lists = allLists();
   const count = (t) => lists.filter((l) => l.type === t).length;
   const chips = [
     ['all', '', 'Tümü', lists.length],
@@ -353,16 +446,40 @@ function renderFilters() {
 function renderLists() {
   const main = $('#lists');
   main.textContent = '';
-  let lists = M.liveLists(state.nb);
-  if (state.ui.filter !== 'all') lists = lists.filter((l) => l.type === state.ui.filter);
-  if (!lists.length) {
-    main.append(h('div', { class: 'empty' },
+  const multi = state.books.length > 1;
+  main.classList.toggle('multi', multi);
+  let any = false;
+  for (const book of state.books) {
+    let lists = M.liveLists(book.nb);
+    if (state.ui.filter !== 'all') lists = lists.filter((l) => l.type === state.ui.filter);
+    if (lists.length) any = true;
+    const collapsed = multi && (state.ui.booksCollapsed || []).includes(book.id);
+    const grid = h('div', { class: 'book-lists', dataset: { book: book.id } }, collapsed ? null : lists.map((l) => card(l)));
+    enableBookDrop(grid, book);
+    if (!multi) { main.append(grid); continue; }
+    const shared = !book.info || !book.info.ownedByMe || book.info.shared;
+    main.append(h('section', { class: 'book' + (collapsed ? ' collapsed' : ''), dataset: { book: book.id } },
+      h('div', { class: 'book-head', onclick: (e) => { if (!e.target.closest('button')) toggleBook(book.id); } },
+        h('button', { class: 'fold', title: collapsed ? 'Aç' : 'Daralt', onclick: () => toggleBook(book.id) }, svg(ICON.chev)),
+        h('h2', null, bookName(book)),
+        h('span', { class: 'book-tag' + (shared ? ' shared' : '') }, shared ? '👥 ortak' : '🔒 yalnızca sen'),
+        h('span', { class: 'count' }, `${M.liveLists(book.nb).length} liste`),
+        h('span', { class: 'spacer' }),
+        h('button', { class: 'chip add', title: `“${bookName(book)}” defterine yeni liste`, onclick: (e) => newListMenu(e.currentTarget, book.id) },
+          svg(ICON.plus), h('span', null, 'Yeni'))),
+      grid));
+  }
+  if (!any && !multi) {
+    main.querySelector('.book-lists')?.append(h('div', { class: 'empty' },
       h('div', { class: 'empty-emoji' }, '📒'),
       h('p', null, state.settings.syncState === 'syncing' && !state.nb?.lists?.length ? 'Defter yükleniyor…' : 'Burada henüz liste yok.'),
       h('button', { class: 'primary', onclick: (e) => newListMenu(e.currentTarget) }, 'Yeni liste oluştur')));
-    return;
   }
-  for (const l of lists) main.append(card(l));
+}
+function toggleBook(id) {
+  const c = new Set(state.ui.booksCollapsed || []);
+  c.has(id) ? c.delete(id) : c.add(id);
+  saveUi({ booksCollapsed: [...c] }).then(render);
 }
 
 function card(list) {
@@ -393,7 +510,7 @@ function card(list) {
     h('button', { class: 'icon-btn', title: 'Diğer', onclick: (e) => cardMenu(e.currentTarget, list) }, svg(ICON.more)),
   );
 
-  const listNew = isNew(list);
+  const listNew = isNew(list, list._nb);
   if (listNew) {
     head.classList.add('is-new');
     head.title = `${personName(list.by)} yeni liste ekledi — görüldü saymak için tıkla`;
@@ -407,38 +524,50 @@ function card(list) {
   });
   const el = h('section', { class: `card c-${list.color || 'sun'}${collapsed ? ' collapsed' : ''}${listNew ? ' new-list' : ''}`, dataset: { id: list.id } }, head);
   enableDrop(el, list);
+  enableCardDrag(head, el, list, editingTitle);
   if (collapsed) {
-    if (list.type !== 'note' && open.length) {
-      el.append(h('div', { class: 'peek', title: 'Açmak için tıkla', onclick: () => toggleCollapse(list.id) },
-        open.slice(0, 3).map((i) => i.text).join(' · ') + (open.length > 3 ? ' …' : '')));
-    }
+    // Kapalıyken her liste türünde ilk satır görünür; tıklayınca açılır
+    const lines = list.type === 'note' ? (list.note || '').split('\n').map((x) => x.trim()).filter(Boolean) : (open.length ? open : items).map((i) => i.text.split('\n')[0]);
+    const extra = Math.max(0, lines.length - 1) + (list.type === 'note' ? 0 : 0);
+    el.append(h('div', { class: 'peek', title: 'Açmak için tıkla', onclick: () => toggleCollapse(list.id) },
+      h('span', { class: 'peek-line' }, lines[0] || (list.type === 'note' ? '(boş not)' : '(boş liste)')),
+      extra ? h('small', null, `+${extra}`) : null,
+      (list.photos?.length || items.some((i) => i.photos?.length)) ? h('small', null, '📷') : null));
     return el;
   }
 
   if (list.type === 'note') {
     const ta = h('textarea', {
-      class: 'note sticky', dataset: { key: 'note:' + list.id }, placeholder: 'Not yaz…', rows: '4',
+      class: 'note sticky', dataset: { key: 'note:' + list.id }, placeholder: 'Not yaz… (resim yapıştırabilirsin)', rows: '4',
       oninput: (e) => { autoGrow(e.target); saveNoteSoon(list.id, e.target.value); },
+      onpaste: (e) => {
+        const imgs = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
+        if (imgs.length) { e.preventDefault(); addPhotos(list, null, imgs); }
+      },
       onblur: (e) => saveNoteNow(list.id, e.target.value),
     });
     ta.value = list.note || '';
     el.append(ta);
     requestAnimationFrame(() => autoGrow(ta));
+    const ph = photoStrip(list, null);
+    if (ph) el.append(ph);
     return el;
   }
 
   const addKey = 'add:' + list.id;
-  const input = h('input', {
-    class: 'add-input', dataset: { key: addKey }, maxlength: '500',
-    placeholder: (list.type === 'shopping' ? 'Ne alınacak?' : 'Yeni madde ekle') + (WEB ? '' : ' (Enter)'), enterkeyhint: 'done',
-    value: state.drafts[addKey] || '',
-    oninput: (e) => { state.drafts[addKey] = e.target.value; },
+  const input = h('textarea', {
+    class: 'add-input', dataset: { key: addKey }, maxlength: '2000', rows: '1',
+    placeholder: (list.type === 'shopping' ? 'Ne alınacak?' : 'Yeni madde ekle') + (WEB ? '' : ' (Enter · alt satır: Shift+Enter)'), enterkeyhint: 'done',
+    oninput: (e) => { state.drafts[addKey] = e.target.value; autoGrowLine(e.target); },
+    onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); form.requestSubmit(); } },
     onpaste: (e) => {
+      const imgs = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
+      if (imgs.length) { e.preventDefault(); addPhotos(list, 'new', imgs, input.value.trim()); input.value = ''; state.drafts[addKey] = ''; return; }
       const txt = e.clipboardData?.getData('text') || '';
       const lines = txt.split(/\r?\n/).map((s) => s.replace(/^\s*([-*•▫️✔️☐☑]|\d+[.)])\s*/u, '').trim()).filter(Boolean);
       if (lines.length > 1) {
         e.preventDefault();
-        act((nb) => lines.forEach((ln) => M.addItem(nb, list.id, ln, me())));
+        actOn(list, (nb) => lines.forEach((ln) => M.addItem(nb, list.id, ln, me())));
         toast(`${lines.length} madde eklendi`);
       }
     },
@@ -452,30 +581,51 @@ function card(list) {
       state.drafts[addKey] = '';
       input.value = '';
       state.focusAfter = addKey;
-      act((nb) => M.addItem(nb, list.id, v, me()));
+      actOn(list, (nb) => M.addItem(nb, list.id, v, me()));
     },
   }, h('span', { class: 'add-plus' }, svg(ICON.plus)), input);
+  input.value = state.drafts[addKey] || '';
+  requestAnimationFrame(() => autoGrowLine(input));
 
-  const ul = h('ul', { class: 'items' }, open.map((i) => itemRow(list, i)));
+  const ul = h('ul', { class: 'items' }, open.map((i, n) => itemRow(list, i, n)));
   el.append(form, ul);
   if (done.length) {
     el.append(h('ul', { class: 'items done' }, done.map((i) => itemRow(list, i))));
   }
+  const ph = photoStrip(list, null);
+  if (ph) el.append(ph);
   return el;
 }
 
-function itemRow(list, it) {
-  const fresh = isNew(it);
+function itemRow(list, it, index = 0) {
+  const fresh = isNew(it, list._nb);
   const editing = state.editing?.listId === list.id && state.editing.itemId === it.id;
   const text = editing
-    ? h('input', {
-        class: 'item-input sticky', value: it.text, dataset: { key: 'item:' + it.id }, maxlength: '500',
-        onkeydown: (e) => { if (e.key === 'Enter') e.target.blur(); if (e.key === 'Escape') { e.target.value = it.text; e.target.blur(); } },
+    ? h('textarea', {
+        class: 'item-input sticky', value: it.text, dataset: { key: 'item:' + it.id }, maxlength: '2000', rows: '2',
+        onkeydown: (e) => {
+          if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); e.target.blur(); }
+          if (e.key === 'Escape') { e.target.value = it.text; e.target.blur(); }
+        },
+        oninput: (e) => autoGrowLine(e.target, 2),
+        onfocus: (e) => autoGrowLine(e.target, 2),
         onblur: (e) => finishItem(list, it, e.target.value),
       })
     : h('span', {
         class: 'item-text', title: fresh ? 'Görüldü saymak için tıkla' : 'Düzenlemek için tıkla',
-        onclick: (e) => { if (fresh) { e.stopPropagation(); markSeen(it.id); return; } startEdit({ listId: list.id, itemId: it.id }); },
+        onclick: (e) => {
+          if (fresh) { e.stopPropagation(); markSeen(it.id); return; }
+          if (String(getSelection() || '').trim()) return; // yazı seçildiyse düzenlemeye geçme, kopyalanabilsin
+          startEdit({ listId: list.id, itemId: it.id });
+        },
+        // Yazının üstünden basılınca satır sürüklenmesin, metin seçilebilsin
+        onpointerdown: (e) => {
+          const li = e.currentTarget.closest('li');
+          if (!li || e.pointerType === 'touch') return;
+          li.draggable = false;
+          document.addEventListener('pointerup', () => setTimeout(() => { li.draggable = true; }), { once: true });
+        },
+        oncontextmenu: (e) => e.stopPropagation(),
       }, linkify(it.text));
   return h('li', {
     class: 'item' + (it.done ? ' is-done' : '') + (dueState(it) ? ' ' + dueState(it) : '') + (fresh ? ' is-new' : ''),
@@ -483,14 +633,15 @@ function itemRow(list, it) {
     onclick: fresh ? () => markSeen(it.id) : null,
     draggable: editing ? null : 'true',
     ondragstart: (e) => {
-      e.dataTransfer.setData('application/x-ortak-defter', JSON.stringify({ listId: list.id, itemId: it.id }));
+      e.stopPropagation();
+      e.dataTransfer.setData('application/x-ortak-defter', JSON.stringify({ nbId: list._nb, listId: list.id, itemId: it.id }));
       e.dataTransfer.effectAllowed = 'move';
       document.body.classList.add('dragging');
     },
     ondragend: () => { document.body.classList.remove('dragging'); document.querySelectorAll('.drop-target').forEach((x) => x.classList.remove('drop-target')); },
   },
-    checkButton(list, it),
-    h('div', { class: 'item-body' }, text, itemMeta(list, it)),
+    markerEl(list, it, index),
+    h('div', { class: 'item-body' }, text, itemMeta(list, it), photoStrip(list, it)),
     !it.done ? h('button', {
       class: 'alarm' + (it.due ? ' has' : ''), title: 'Hatırlatma, tekrar, kim yapacak',
       onclick: (e) => dueMenu(e.currentTarget, list, it),
@@ -502,10 +653,221 @@ function itemRow(list, it) {
     h('button', {
       class: 'del', title: 'Sil',
       onclick: () => {
-        act((nb) => M.deleteItem(nb, list.id, it.id));
-        toast('Silindi', 'Geri al', () => act((nb) => M.updateItem(nb, list.id, it.id, { deleted: false })));
+        actOn(list, (nb) => M.deleteItem(nb, list.id, it.id));
+        toast('Silindi', 'Geri al', () => actOn(list, (nb) => M.updateItem(nb, list.id, it.id, { deleted: false })));
       },
     }, svg(ICON.x)));
+}
+
+async function copyText(t, msg = 'Kopyalandı') {
+  try { await navigator.clipboard.writeText(t); toast('📋 ' + msg); }
+  catch (_) {
+    // eski telefon tarayıcıları için yedek yol
+    const ta = h('textarea', { style: 'position:fixed;opacity:0' }); ta.value = t; document.body.append(ta); ta.select();
+    try { document.execCommand('copy'); toast('📋 ' + msg); } catch (_) { toast('Kopyalanamadı'); }
+    ta.remove();
+  }
+}
+
+// ---------- Fotoğraflar ----------
+// Büyük hali Drive'da (defterin "Fotoğraflar" klasöründe), küçük önizlemesi defterin içinde durur.
+const fullCache = new Map(); // fotoğraf kimliği → blob
+function photoStrip(list, it) {
+  const photos = (it ? it.photos : list.photos) || [];
+  if (!photos.length) return null;
+  return h('div', { class: 'photos' + (it ? ' small' : '') }, photos.map((p) => h('img', {
+    class: 'thumb', src: p.thumb, alt: 'Fotoğraf', title: 'Büyütmek için tıkla · sağ tık: kopyala, indir, sil', loading: 'lazy',
+    onclick: (e) => { e.stopPropagation(); openLightbox(list, it, p); },
+    oncontextmenu: (e) => { e.preventDefault(); e.stopPropagation(); photoMenu({ x: e.clientX, y: e.clientY }, list, it, p); },
+  })));
+}
+
+function pickPhotos(list, it) {
+  if (!canUpload()) return;
+  if (state.mode === 'popup') { chrome.tabs.create({ url: chrome.runtime.getURL('app.html') }); toast('Fotoğrafı yeni sekmeden ekle'); return; }
+  const inp = h('input', { type: 'file', accept: 'image/*', multiple: true, style: 'display:none' });
+  inp.addEventListener('change', () => { const files = [...(inp.files || [])]; inp.remove(); if (files.length) addPhotos(list, it, files); });
+  document.body.append(inp);
+  inp.click();
+}
+function canUpload() {
+  if (!signedIn() || state.settings.activeId === 'local') { toast('Fotoğraf eklemek için önce Google ile giriş yap'); return false; }
+  return true;
+}
+
+async function prepareImage(file) {
+  const bmp = await createImageBitmap(file);
+  const draw = (max, q) => {
+    const k = Math.min(1, max / Math.max(bmp.width, bmp.height));
+    const c = document.createElement('canvas');
+    c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    return c;
+  };
+  const big = draw(1600);
+  const full = await new Promise((r) => big.toBlob(r, 'image/jpeg', 0.82));
+  const thumb = draw(220).toDataURL('image/jpeg', 0.7);
+  return { full, thumb, w: bmp.width, h: bmp.height };
+}
+
+const folderJobs = {};
+async function ensurePhotoFolder(nbId) {
+  const book = state.books.find((b) => b.id === nbId);
+  const have = book?.nb?.links?.photoFolder?.url;
+  if (have) return have;
+  if (folderJobs[nbId]) return folderJobs[nbId];
+  folderJobs[nbId] = (async () => {
+    const f = await D.createFolder(`Ortak Defter — ${bookName(book)} — Fotoğraflar`);
+    await act((nb) => M.setLink(nb, 'photoFolder', f.id), nbId);
+    for (const e of bookMembers(book)) await D.addMember(f.id, e, '', false).catch(() => {});
+    return f.id;
+  })();
+  try { return await folderJobs[nbId]; } finally { delete folderJobs[nbId]; }
+}
+function bookMembers(book) {
+  const set = new Set(Object.keys(book?.nb?.people || {}));
+  if (book?.info?.ownerEmail) set.add(book.info.ownerEmail);
+  if (book?.info?.shared) familyEmails().forEach((e) => set.add(e));
+  set.delete(me());
+  return [...set];
+}
+// Başka deftere taşınan fotoğrafları o defteri görenlerle de paylaş
+async function sharePhotosTo(photos, nbId) {
+  const members = bookMembers(state.books.find((b) => b.id === nbId));
+  for (const p of photos) for (const e of members) await D.addMember(p.id, e, '', false).catch(() => {});
+}
+
+// it: madde | null (listeye/nota ekle) | 'new' (fotoğraflı yeni madde)
+async function addPhotos(list, it, files, text = '') {
+  if (!canUpload()) return;
+  toast(files.length > 1 ? `${files.length} fotoğraf yükleniyor…` : 'Fotoğraf yükleniyor…');
+  try {
+    const folder = await ensurePhotoFolder(list._nb);
+    const photos = [];
+    for (const f of files) {
+      const img = await prepareImage(f);
+      const up = await D.uploadImage(img.full, `foto-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.jpg`, folder);
+      fullCache.set(up.id, img.full);
+      photos.push({ id: up.id, thumb: img.thumb, w: img.w, h: img.h, by: me(), at: Date.now() });
+    }
+    await actOn(list, (nb) => {
+      if (it === 'new') {
+        const n = M.addItem(nb, list.id, text || (photos.length > 1 ? `📷 ${photos.length} fotoğraf` : '📷 Fotoğraf'), me());
+        if (n) n.photos = photos;
+      } else if (it) {
+        const cur = M.findList(nb, list.id)?.items.find((i) => i.id === it.id);
+        if (cur) M.updateItem(nb, list.id, it.id, { photos: [...(cur.photos || []), ...photos] });
+      } else {
+        const cur = M.findList(nb, list.id);
+        if (cur) M.updateList(nb, list.id, { photos: [...(cur.photos || []), ...photos] });
+      }
+    });
+    toast('📷 Eklendi');
+  } catch (e) {
+    toast('Fotoğraf eklenemedi: ' + (e.message || e));
+  }
+}
+
+async function fullBlob(p) {
+  if (fullCache.has(p.id)) return fullCache.get(p.id);
+  const b = await D.downloadBlob(p.id);
+  fullCache.set(p.id, b);
+  return b;
+}
+async function toPng(blob) {
+  const bmp = await createImageBitmap(blob);
+  const c = document.createElement('canvas');
+  c.width = bmp.width; c.height = bmp.height;
+  c.getContext('2d').drawImage(bmp, 0, 0);
+  return new Promise((r) => c.toBlob(r, 'image/png'));
+}
+function copyPhoto(p) {
+  try {
+    const item = new ClipboardItem({ 'image/png': fullBlob(p).then(toPng) });
+    navigator.clipboard.write([item]).then(() => toast('📋 Resim kopyalandı, istediğin yere yapıştır'), () => toast('Kopyalanamadı'));
+  } catch (_) { toast('Bu tarayıcı resim kopyalamayı desteklemiyor'); }
+}
+async function downloadPhoto(p) {
+  const url = URL.createObjectURL(await fullBlob(p));
+  const a = h('a', { href: url, download: `ortak-defter-${p.id.slice(0, 6)}.jpg` });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+function removePhoto(list, it, p) {
+  actOn(list, (nb) => {
+    if (it) {
+      const cur = M.findList(nb, list.id)?.items.find((i) => i.id === it.id);
+      if (cur) M.updateItem(nb, list.id, it.id, { photos: (cur.photos || []).filter((x) => x.id !== p.id) });
+    } else {
+      const cur = M.findList(nb, list.id);
+      if (cur) M.updateList(nb, list.id, { photos: (cur.photos || []).filter((x) => x.id !== p.id) });
+    }
+  });
+  if (p.by === me()) D.trashFile(p.id).catch(() => {});
+  closeLightbox();
+  toast('Fotoğraf silindi');
+}
+function photoMenu(anchor, list, it, p) {
+  popover(anchor, (m) => {
+    m.append(menuItem('📋  Resmi kopyala', () => copyPhoto(p)));
+    m.append(menuItem('🔍  Büyük aç', () => openLightbox(list, it, p)));
+    m.append(menuItem('⬇️  İndir', () => downloadPhoto(p)));
+    m.append(confirmItem('🗑️  Sil', 'Silmek için tekrar tıkla', () => removePhoto(list, it, p)));
+  });
+}
+
+// Büyük görünüm (açılır pencere)
+let lightboxEl = null;
+function openLightbox(list, it, p) {
+  closeLightbox();
+  const photos = (it ? it.photos : list.photos) || [p];
+  let idx = Math.max(0, photos.findIndex((x) => x.id === p.id));
+  const img = h('img', { class: 'lb-img', alt: 'Fotoğraf' });
+  const cap = h('div', { class: 'lb-cap' });
+  const show = async () => {
+    const cur = photos[idx];
+    img.src = cur.thumb;
+    img.classList.add('loading');
+    cap.textContent = `${it ? it.text.split('\n')[0] : list.title}${photos.length > 1 ? ` · ${idx + 1}/${photos.length}` : ''}${cur.by ? ' · ' + personName(cur.by) : ''}`;
+    try {
+      const url = URL.createObjectURL(await fullBlob(cur));
+      if (photos[idx] === cur) { img.src = url; img.classList.remove('loading'); }
+    } catch (_) { cap.textContent += ' · büyük hali yüklenemedi'; }
+  };
+  const nav = (d) => { idx = (idx + d + photos.length) % photos.length; show(); };
+  img.addEventListener('contextmenu', (e) => { e.preventDefault(); photoMenu({ x: e.clientX, y: e.clientY }, list, it, photos[idx]); });
+  lightboxEl = h('div', { class: 'lightbox', onclick: (e) => { if (e.target === lightboxEl) closeLightbox(); } },
+    img, cap,
+    photos.length > 1 ? h('button', { class: 'lb-nav prev', title: 'Önceki', onclick: () => nav(-1) }, '‹') : null,
+    photos.length > 1 ? h('button', { class: 'lb-nav next', title: 'Sonraki', onclick: () => nav(1) }, '›') : null,
+    h('div', { class: 'lb-bar' },
+      h('button', { onclick: () => copyPhoto(photos[idx]) }, '📋 Kopyala'),
+      h('button', { onclick: () => downloadPhoto(photos[idx]) }, '⬇️ İndir'),
+      h('button', { onclick: (e) => photoMenu(e.currentTarget, list, it, photos[idx]) }, '⋯'),
+      h('button', { onclick: closeLightbox }, '✕ Kapat')));
+  document.body.append(lightboxEl);
+  lightboxEl._key = (e) => { if (e.key === 'Escape') closeLightbox(); if (e.key === 'ArrowRight') nav(1); if (e.key === 'ArrowLeft') nav(-1); };
+  document.addEventListener('keydown', lightboxEl._key);
+  show();
+}
+function closeLightbox() {
+  if (!lightboxEl) return;
+  document.removeEventListener('keydown', lightboxEl._key);
+  lightboxEl.remove();
+  lightboxEl = null;
+}
+
+// Madde işareti: kutucuk (varsayılan), numara, nokta, tire
+function markerEl(list, it, index) {
+  const mk = list.marker || 'check';
+  if (mk === 'check' || it.done) return checkButton(list, it);
+  return h('span', { class: 'marker mk-' + mk, title: 'Tamamlandı işaretlemek için ⋯ menüsü' },
+    mk === 'number' ? `${index + 1}.` : mk === 'bullet' ? '•' : '–');
+}
+function autoGrowLine(ta, minRows = 1) {
+  ta.style.height = 'auto';
+  const lh = parseFloat(getComputedStyle(ta).lineHeight) || 20;
+  ta.style.height = Math.max(ta.scrollHeight, lh * minRows) + 'px';
 }
 
 function checkButton(list, it) {
@@ -513,9 +875,9 @@ function checkButton(list, it) {
     class: 'check', role: 'checkbox', 'aria-checked': String(!!it.done), title: it.done ? 'Geri al' : 'Tamamlandı',
     onclick: () => {
       markSeen(it.id);
-      if (it.done) { act((nb) => M.uncompleteItem(nb, list.id, it.id)); return; }
+      if (it.done) { actOn(list, (nb) => M.uncompleteItem(nb, list.id, it.id)); return; }
       let next = null;
-      act((nb) => { next = M.completeItem(nb, list.id, it.id, me()); })
+      actOn(list, (nb) => { next = M.completeItem(nb, list.id, it.id, me()); })
         .then(() => { if (next) toast(`🔁 Sonraki: ${fmtDue({ due: next, allDay: it.allDay })}`); });
     },
   }, svg(ICON.check));
@@ -543,8 +905,9 @@ function dueState(it) {
   if (startOfDay(it.due) === startOfDay()) return 'due-today';
   return '';
 }
-const personName = (email) => (email && email === me() ? 'Ben' : M.firstName(state.nb, email));
-const manyPeople = () => Object.keys(state.nb?.people || {}).length > 1;
+const allPeople = () => Object.assign({}, ...state.books.map((b) => b.nb?.people || {}));
+const personName = (email) => (email && email === me() ? 'Ben' : M.firstName({ people: allPeople() }, email));
+const manyPeople = (list) => Object.keys((list ? bookOf(list)?.nb?.people : allPeople()) || {}).length > 1;
 function personChip(email) {
   const n = personName(email);
   let hsh = 0; for (const c of email || '') hsh = (hsh * 31 + c.charCodeAt(0)) % 360;
@@ -562,7 +925,7 @@ function itemMeta(list, it, withList = false) {
   }
   if (it.repeat) parts.push(h('span', { class: 'm-rep' }, '🔁 ' + M.REPEATS[it.repeat].toLocaleLowerCase('tr')));
   if (it.assignee) parts.push(personChip(it.assignee));
-  if (manyPeople() && !withList) {
+  if (manyPeople(list) && !withList) {
     if (it.done && it.doneBy) parts.push(h('span', { class: 'm-by' }, `✓ ${personName(it.doneBy)}`));
     else if (it.repeat && it.doneBy && it.lastDone) parts.push(h('span', { class: 'm-by' }, `son: ${personName(it.doneBy)}, ${new Date(it.lastDone).toLocaleDateString('tr-TR', { day: 'numeric', month: 'short' })}`));
     else if (it.by && it.by !== me()) parts.push(h('span', { class: 'm-by' }, `${personName(it.by)} ekledi`));
@@ -572,30 +935,53 @@ function itemMeta(list, it, withList = false) {
 
 // Madde menüsü: bağlantı, taşı, düzenle, sil
 function itemMenu(anchor, list, it) {
-  const targets = M.liveLists(state.nb).filter((l) => l.id !== list.id && l.type !== 'note');
+  const targets = state.books.map((b) => [b, M.liveLists(b.nb).filter((l) => l.id !== list.id && l.type !== 'note')]).filter(([, ls]) => ls.length);
   popover(anchor, (p) => {
+    if ((list.marker || 'check') !== 'check' && !it.done) {
+      p.append(menuItem('✓  Tamamlandı işaretle', () => actOn(list, (nb) => M.completeItem(nb, list.id, it.id, me()))));
+    }
+    p.append(menuItem('📋  Kopyala', () => copyText(it.text, 'Madde kopyalandı')));
+    p.append(menuItem('📷  Fotoğraf ekle', () => pickPhotos(list, it)));
     p.append(menuItem(it.link ? '🔗  Bağlantıyı düzenle' : '🔗  Bağlantı ekle', () => { setTimeout(() => linkMenu(anchor, list, it)); }));
     p.append(menuItem('⏰  Hatırlatma, tekrar, kim yapacak', () => { setTimeout(() => dueMenu(anchor, list, it)); }));
     p.append(menuItem('✏️  Yazıyı düzenle', () => startEdit({ listId: list.id, itemId: it.id })));
     if (targets.length) {
       p.append(h('div', { class: 'mh' }, 'Başka listeye taşı'));
-      for (const l of targets) {
-        p.append(menuItem(`${l.icon || (M.LIST_TYPES[l.type] || M.LIST_TYPES.todo).icon}  ${l.title}`, () => moveTo(list, it, l)));
+      for (const [b, ls] of targets) {
+        if (state.books.length > 1) p.append(h('div', { class: 'tpl-cat' }, bookName(b)));
+        for (const l of ls) p.append(menuItem(`${l.icon || (M.LIST_TYPES[l.type] || M.LIST_TYPES.todo).icon}  ${l.title}`, () => moveTo(list, it, l)));
       }
     }
     p.append(h('hr'));
     p.append(menuItem('🗑️  Sil', () => {
-      act((nb) => M.deleteItem(nb, list.id, it.id));
-      toast('Silindi', 'Geri al', () => act((nb) => M.updateItem(nb, list.id, it.id, { deleted: false })));
+      actOn(list, (nb) => M.deleteItem(nb, list.id, it.id));
+      toast('Silindi', 'Geri al', () => actOn(list, (nb) => M.updateItem(nb, list.id, it.id, { deleted: false })));
     }, 'danger'));
   });
 }
-function moveTo(from, it, to) {
-  act((nb) => M.moveItem(nb, from.id, it.id, to.id));
-  toast(`“${it.text.slice(0, 30)}” → ${to.title}`, 'Geri al', () => act((nb) => M.moveItem(nb, to.id, it.id, from.id)));
+async function moveTo(from, it, to) {
+  if (from._nb === to._nb) {
+    act((nb) => M.moveItem(nb, from.id, it.id, to.id), from._nb);
+    toast(`“${it.text.slice(0, 30)}” → ${to.title}`, 'Geri al', () => act((nb) => M.moveItem(nb, to.id, it.id, from.id), from._nb));
+    return;
+  }
+  // Başka deftere: önce yeni yerine ekle, sonra eskisinden kaldır
+  await act((nb) => M.insertItemCopy(nb, to.id, it), to._nb);
+  await act((nb) => M.deleteItem(nb, from.id, it.id), from._nb);
+  if (it.photos?.length) sharePhotosTo(it.photos, to._nb);
+  toast(`“${it.text.slice(0, 30)}” → ${bookName(bookOf(to))} / ${to.title}`);
 }
 // Sürükle-bırak: madde başka bir listenin üzerine bırakılınca oraya taşınır
 function enableDrop(cardEl, list) {
+  // Bilgisayardan resim dosyası sürüklenirse fotoğraf olarak eklenir
+  cardEl.addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); cardEl.classList.add('drop-target'); } });
+  cardEl.addEventListener('drop', (e) => {
+    const imgs = [...(e.dataTransfer.files || [])].filter((f) => f.type.startsWith('image/'));
+    if (!imgs.length) return;
+    e.preventDefault();
+    cardEl.classList.remove('drop-target');
+    addPhotos(list, list.type === 'note' ? null : 'new', imgs);
+  });
   if (list.type === 'note') return;
   cardEl.addEventListener('dragover', (e) => {
     if (!e.dataTransfer.types.includes('application/x-ortak-defter')) return;
@@ -609,10 +995,91 @@ function enableDrop(cardEl, list) {
     let d; try { d = JSON.parse(e.dataTransfer.getData('application/x-ortak-defter')); } catch (_) { return; }
     e.preventDefault();
     if (!d || d.listId === list.id) return;
-    const from = M.findList(state.nb, d.listId);
+    const fromBook = state.books.find((b) => b.id === d.nbId) || bookOf(list);
+    const from = M.liveLists(fromBook.nb).find((l) => l.id === d.listId);
     const it = from?.items.find((i) => i.id === d.itemId);
     if (from && it) moveTo(from, it, list);
   });
+}
+
+// Kartı (listeyi) başlığından tutup sürükleyerek yerini değiştir — defterler arasında da
+let dragList = null;
+function enableCardDrag(head, el, list, editing) {
+  if (editing) return;
+  head.draggable = true;
+  head.addEventListener('dragstart', (e) => {
+    if (e.target.closest('input, textarea')) { e.preventDefault(); return; }
+    dragList = { nbId: list._nb, id: list.id };
+    e.dataTransfer.setData('application/x-od-list', JSON.stringify(dragList));
+    e.dataTransfer.effectAllowed = 'move';
+    el.classList.add('dragging-card');
+    document.body.classList.add('dragging');
+  });
+  head.addEventListener('dragend', () => {
+    dragList = null;
+    el.classList.remove('dragging-card');
+    document.body.classList.remove('dragging');
+    document.querySelectorAll('.drop-before, .drop-after, .drop-target').forEach((x) => x.classList.remove('drop-before', 'drop-after', 'drop-target'));
+  });
+  el.addEventListener('dragover', (e) => {
+    if (!e.dataTransfer.types.includes('application/x-od-list') || !dragList || dragList.id === list.id) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const r = el.getBoundingClientRect();
+    const before = e.clientY < r.top + r.height / 2;
+    el.classList.toggle('drop-before', before);
+    el.classList.toggle('drop-after', !before);
+  });
+  el.addEventListener('dragleave', (e) => { if (!el.contains(e.relatedTarget)) el.classList.remove('drop-before', 'drop-after'); });
+  el.addEventListener('drop', (e) => {
+    if (!e.dataTransfer.types.includes('application/x-od-list')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const before = el.classList.contains('drop-before');
+    el.classList.remove('drop-before', 'drop-after');
+    let d; try { d = JSON.parse(e.dataTransfer.getData('application/x-od-list')); } catch (_) { return; }
+    if (d && d.id !== list.id) placeList(d, list._nb, list.id, before);
+  });
+}
+function enableBookDrop(grid, book) {
+  grid.addEventListener('dragover', (e) => {
+    if (!e.dataTransfer.types.includes('application/x-od-list')) return;
+    e.preventDefault();
+    grid.classList.add('drop-target');
+  });
+  grid.addEventListener('dragleave', (e) => { if (!grid.contains(e.relatedTarget)) grid.classList.remove('drop-target'); });
+  grid.addEventListener('drop', (e) => {
+    grid.classList.remove('drop-target');
+    if (!e.dataTransfer.types.includes('application/x-od-list')) return;
+    e.preventDefault();
+    let d; try { d = JSON.parse(e.dataTransfer.getData('application/x-od-list')); } catch (_) { return; }
+    if (d) placeList(d, book.id, null, false); // boş yere bırakıldı: sona ekle
+  });
+}
+// Listeyi hedef listenin önüne/arkasına yerleştir (hedef yoksa sona)
+async function placeList(src, dstNb, targetId, before) {
+  const dstBook = state.books.find((b) => b.id === dstNb);
+  const srcBook = state.books.find((b) => b.id === src.nbId);
+  const lists = M.liveLists(dstBook.nb).filter((l) => l.id !== src.id);
+  let order;
+  const i = targetId ? lists.findIndex((l) => l.id === targetId) : -1;
+  if (i < 0) order = (lists.length ? (lists[lists.length - 1].order || 0) : 0) + 1;
+  else {
+    const t = lists[i].order || 0;
+    const nb2 = before ? lists[i - 1] : lists[i + 1];
+    order = nb2 ? (t + (nb2.order || 0)) / 2 : (before ? t - 1 : t + 1);
+  }
+  if (src.nbId === dstNb) {
+    await act((nb) => M.updateList(nb, src.id, { order }), dstNb);
+    return;
+  }
+  const list = M.liveLists(srcBook.nb).find((l) => l.id === src.id);
+  if (!list) return;
+  await act((nb) => M.cloneListInto(nb, list, order), dstNb);
+  await act((nb) => M.deleteList(nb, list.id), src.nbId);
+  const photos = [...(list.photos || []), ...M.liveItems(list).flatMap((it) => it.photos || [])];
+  if (photos.length) sharePhotosTo(photos, dstNb);
+  toast(`“${list.title}” → ${bookName(dstBook)}`);
 }
 
 // Maddeye bağlantı ekle / düzenle
@@ -624,7 +1091,7 @@ function linkMenu(anchor, list, it) {
     const link = M.normalizeUrl(raw);
     if (raw && !link) { toast('Bu bağlantı geçerli görünmüyor'); url.focus(); return; }
     closePopover();
-    act((nb) => M.updateItem(nb, list.id, it.id, { link, linkTitle: link ? title.value.trim() : '' }));
+    actOn(list, (nb) => M.updateItem(nb, list.id, it.id, { link, linkTitle: link ? title.value.trim() : '' }));
     if (link) toast('🔗 Bağlantı eklendi');
   };
   const onKey = (e) => { if (e.key === 'Enter') { e.preventDefault(); save(); } };
@@ -643,7 +1110,7 @@ function linkMenu(anchor, list, it) {
       }, '📋 Panodan yapıştır')));
     }
     p.append(h('div', { class: 'row end' },
-      it.link ? h('button', { type: 'button', class: 'ghost', onclick: () => { closePopover(); act((nb) => M.updateItem(nb, list.id, it.id, { link: '', linkTitle: '' })); } }, 'Bağlantıyı kaldır') : null,
+      it.link ? h('button', { type: 'button', class: 'ghost', onclick: () => { closePopover(); actOn(list, (nb) => M.updateItem(nb, list.id, it.id, { link: '', linkTitle: '' })); } }, 'Bağlantıyı kaldır') : null,
       h('button', { type: 'button', class: 'primary', onclick: save }, 'Kaydet')));
   }, 'wide form');
   setTimeout(() => url.focus());
@@ -671,7 +1138,7 @@ function dueMenu(anchor, list, it) {
       allDay = !time.value;
     }
     closePopover();
-    act((nb) => M.updateItem(nb, list.id, it.id, {
+    actOn(list, (nb) => M.updateItem(nb, list.id, it.id, {
       due, allDay, snooze: 0, repeat: due ? repeat : '', repeatDay: due && repeat ? new Date(due).getDate() : 0, assignee,
     }));
     if (due) toast(WEB ? 'Kaydedildi. Hatırlatma bildirimi bilgisayardaki eklentide gelir.' : `⏰ ${fmtDue({ due, allDay })} hatırlatılacak`);
@@ -694,7 +1161,7 @@ function dueMenu(anchor, list, it) {
     p.append(reps);
 
     p.append(h('div', { class: 'mh' }, 'Kim yapacak?'));
-    const people = Object.keys(state.nb?.people || {});
+    const people = Object.keys(bookOf(list)?.nb?.people || {});
     if (me() && !people.includes(me())) people.unshift(me());
     const who = h('div', { class: 'quick' });
     for (const [k, label] of [['', 'Herkes'], ...people.map((e) => [e, personName(e)])]) {
@@ -707,7 +1174,7 @@ function dueMenu(anchor, list, it) {
     p.append(h('div', { class: 'row end' },
       it.due || it.assignee ? h('button', { type: 'button', class: 'ghost', onclick: () => {
         closePopover();
-        act((nb) => M.updateItem(nb, list.id, it.id, { due: null, allDay: false, snooze: 0, repeat: '', repeatDay: 0, assignee: '' }));
+        actOn(list, (nb) => M.updateItem(nb, list.id, it.id, { due: null, allDay: false, snooze: 0, repeat: '', repeatDay: 0, assignee: '' }));
       } }, 'Hepsini kaldır') : null,
       h('button', { type: 'button', class: 'primary', onclick: save }, 'Kaydet')));
   }, 'wide form');
@@ -721,7 +1188,7 @@ function renderToday() {
   const t0 = startOfDay();
   const weekEnd = t0 + 8 * DAY;
   const rows = [];
-  for (const l of M.liveLists(state.nb)) {
+  for (const l of allLists()) {
     for (const it of M.liveItems(l)) {
       if (it.due && !it.done && startOfDay(it.due) < weekEnd) rows.push({ l, it });
     }
@@ -765,10 +1232,10 @@ function saveNoteSoon(id, v) {
 }
 function saveNoteNow(id, v) {
   clearTimeout(noteTimers[id]);
-  const l = M.findList(state.nb, id);
+  const l = allLists().find((x) => x.id === id);
   if (l && l.note === v) { if (state.pendingRender) setTimeout(render); return; }
   if (l) l.note = v; // yerelde hemen güncel tut
-  act((nb) => M.updateList(nb, id, { note: v })).then(() => { if (state.pendingRender) render(); });
+  actOn(l, (nb) => M.updateList(nb, id, { note: v })).then(() => { if (state.pendingRender) render(); });
 }
 
 function startEdit(e, selectAll = false) {
@@ -780,14 +1247,14 @@ function startEdit(e, selectAll = false) {
 function finishTitle(list, v) {
   state.editing = null;
   v = v.trim();
-  if (v && v !== list.title) act((nb) => M.updateList(nb, list.id, { title: v }));
+  if (v && v !== list.title) actOn(list, (nb) => M.updateList(nb, list.id, { title: v }));
   else render();
 }
 function finishItem(list, it, v) {
   state.editing = null;
   v = v.trim();
-  if (!v) act((nb) => M.deleteItem(nb, list.id, it.id));
-  else if (v !== it.text) act((nb) => M.updateItem(nb, list.id, it.id, { text: v }));
+  if (!v) actOn(list, (nb) => M.deleteItem(nb, list.id, it.id));
+  else if (v !== it.text) actOn(list, (nb) => M.updateItem(nb, list.id, it.id, { text: v }));
   else render();
 }
 function toggleCollapse(id) {
@@ -805,14 +1272,14 @@ function popover(anchor, build, cls = '') {
   pop.textContent = '';
   build(pop);
   pop.hidden = false;
-  const r = anchor.getBoundingClientRect();
+  const r = anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : { left: anchor.x, right: anchor.x, top: anchor.y, bottom: anchor.y };
   const pw = pop.offsetWidth, ph = pop.offsetHeight;
   // Düğmenin sağ kenarına hizala ama hiçbir zaman pencere dışına taşma
   const left = Math.max(8, Math.min(r.right - pw, window.innerWidth - pw - 8));
   let top = r.bottom + 6;
   if (top + ph > window.innerHeight - 8) top = Math.max(8, r.top - ph - 6);
   Object.assign(pop.style, { left: left + 'px', top: top + 'px' });
-  const onDown = (e) => { if (!pop.contains(e.target) && !anchor.contains(e.target)) closePopover(); };
+  const onDown = (e) => { if (!pop.contains(e.target) && !anchor.contains?.(e.target)) closePopover(); };
   const onKey = (e) => { if (e.key === 'Escape') closePopover(); };
   setTimeout(() => { document.addEventListener('mousedown', onDown); document.addEventListener('keydown', onKey); });
   popoverCleanup = () => { document.removeEventListener('mousedown', onDown); document.removeEventListener('keydown', onKey); };
@@ -852,9 +1319,12 @@ const TEMPLATES = [
               ['🍲', 'Tarifler', 'note', 'mint'], ['📝', 'Notlar', 'note', 'sky'], ['🎯', 'Hedefler', 'todo', 'rose']]],
 ];
 
-function createList(type, title, opts) {
+function createList(type, title, opts, nbId) {
   let id;
-  act((nb) => { id = M.addList(nb, type, title, { ...(opts || {}), by: me() }).id; }).then(() => {
+  nbId = nbId || state.ui.lastBook || state.settings.activeId;
+  if (!state.books.some((b) => b.id === nbId)) nbId = state.settings.activeId;
+  saveUi({ lastBook: nbId });
+  act((nb) => { id = M.addList(nb, type, title, { ...(opts || {}), by: me() }).id; }, nbId).then(() => {
     if (state.ui.filter !== 'all' && state.ui.filter !== type) saveUi({ filter: 'all' });
     if (title) { // hazır listede doğrudan ilk maddeyi yazmaya başla
       state.focusAfter = type === 'note' ? 'note:' + id : 'add:' + id;
@@ -866,18 +1336,29 @@ function createList(type, title, opts) {
   });
 }
 
-function newListMenu(anchor) {
+function newListMenu(anchor, forBook) {
+  let target = forBook || state.ui.lastBook || state.settings.activeId;
+  if (!state.books.some((b) => b.id === target)) target = state.books[0]?.id;
   popover(anchor, (p) => {
     p.append(h('div', { class: 'mh' }, 'Yeni liste'));
+    if (state.books.length > 1 && !forBook) {
+      const row = h('div', { class: 'quick' }, h('span', { class: 'hint' }, 'Hangi deftere?'));
+      for (const b of state.books) {
+        row.append(h('button', { type: 'button', class: b.id === target ? 'on' : '', onclick: (e) => {
+          target = b.id; row.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === e.currentTarget));
+        } }, bookName(b)));
+      }
+      p.append(row);
+    }
     for (const [cat, items] of TEMPLATES) {
       p.append(h('div', { class: 'tpl-cat' }, cat));
       p.append(h('div', { class: 'tpl-grid' }, items.map(([icon, title, type, color]) => h('button', {
         class: 'tpl', title: `${title} (${M.LIST_TYPES[type].label})`,
-        onclick: () => { closePopover(); createList(type, title, { icon, color }); },
+        onclick: () => { closePopover(); createList(type, title, { icon, color }, target); },
       }, h('span', { class: 'e' }, icon), title))));
     }
     p.append(h('div', { class: 'tpl-blank' }, Object.entries(M.LIST_TYPES).map(([type, t]) => h('button', {
-      onclick: () => { closePopover(); createList(type); },
+      onclick: () => { closePopover(); createList(type, undefined, undefined, target); },
     }, `${t.icon} Boş ${t.label.toLocaleLowerCase('tr')}`))));
   }, 'wide');
 }
@@ -899,7 +1380,7 @@ function iconMenu(anchor, list) {
       const list_ = [...new Intl.Segmenter('tr', { granularity: 'grapheme' }).segment(str)].map((x) => x.segment);
       p.append(h('div', { class: 'emoji-grid' }, list_.map((e) => h('button', {
         class: e === current ? 'on' : '', title: e,
-        onclick: () => { closePopover(); act((nb) => M.updateList(nb, list.id, { icon: e })); },
+        onclick: () => { closePopover(); actOn(list, (nb) => M.updateList(nb, list.id, { icon: e })); },
       }, e))));
     }
   }, 'wide');
@@ -908,30 +1389,49 @@ function iconMenu(anchor, list) {
 function cardMenu(anchor, list) {
   const items = M.liveItems(list);
   const doneCount = items.filter((i) => i.done).length;
-  const lists = M.liveLists(state.nb);
+  const lists = M.liveLists(bookOf(list).nb);
   const idx = lists.findIndex((l) => l.id === list.id);
   popover(anchor, (p) => {
     p.append(menuItem('✏️  Adını değiştir', () => startEdit({ listId: list.id, title: true }, true)));
     p.append(menuItem('🎨  Simgeyi değiştir', () => { setTimeout(() => iconMenu(anchor, list)); }));
-    if (doneCount) p.append(menuItem(`🧹  Tamamlananları temizle (${doneCount})`, () => act((nb) => M.clearDone(nb, list.id))));
+    p.append(menuItem('📋  Listeyi kopyala', () => copyText(M.listToText(list, { withDone: true }), 'Liste kopyalandı, istediğin yere yapıştırabilirsin')));
+    p.append(menuItem('📷  Fotoğraf ekle', () => pickPhotos(list, null)));
+    p.append(h('div', { class: 'mh' }, 'Türü'));
+    p.append(h('div', { class: 'quick' }, Object.entries(M.LIST_TYPES).map(([type, t]) => h('button', {
+      type: 'button', class: list.type === type ? 'on' : '',
+      onclick: () => {
+        if (list.type === type) return;
+        closePopover();
+        actOn(list, (nb) => M.convertList(nb, list.id, type));
+        toast(`“${list.title}” artık ${t.label.toLocaleLowerCase('tr')}`);
+      },
+    }, `${t.icon} ${t.label}`))));
+    if (list.type !== 'note') {
+      p.append(h('div', { class: 'mh' }, 'Madde işareti'));
+      p.append(h('div', { class: 'quick' }, Object.entries({ check: '☑ Kutucuk', number: '1. Numara', bullet: '• Nokta', dash: '– Tire' }).map(([k, label]) => h('button', {
+        type: 'button', class: (list.marker || 'check') === k ? 'on' : '',
+        onclick: () => { closePopover(); actOn(list, (nb) => M.updateList(nb, list.id, { marker: k })); },
+      }, label))));
+    }
+    if (doneCount) p.append(menuItem(`🧹  Tamamlananları temizle (${doneCount})`, () => actOn(list, (nb) => M.clearDone(nb, list.id))));
     if (list.type !== 'note' && items.length) {
-      p.append(menuItem('↩️  Hepsini işaretsiz yap', () => act((nb) => items.forEach((i) => i.done && M.updateItem(nb, list.id, i.id, { done: false })))));
+      p.append(menuItem('↩️  Hepsini işaretsiz yap', () => actOn(list, (nb) => items.forEach((i) => i.done && M.updateItem(nb, list.id, i.id, { done: false })))));
     }
     if (idx > 0) p.append(menuItem('⬆️  Yukarı taşı', () => swapOrder(list, lists[idx - 1])));
     if (idx < lists.length - 1) p.append(menuItem('⬇️  Aşağı taşı', () => swapOrder(list, lists[idx + 1])));
     p.append(h('div', { class: 'swatches' }, M.COLORS.map((c) => h('button', {
       class: `sw c-${c}${list.color === c ? ' on' : ''}`, title: 'Renk',
-      onclick: () => { act((nb) => M.updateList(nb, list.id, { color: c })); closePopover(); },
+      onclick: () => { actOn(list, (nb) => M.updateList(nb, list.id, { color: c })); closePopover(); },
     }))));
     p.append(confirmItem('🗑️  Listeyi sil', 'Emin misin? Silmek için tekrar tıkla', () => {
-      act((nb) => M.deleteList(nb, list.id));
-      toast(`“${list.title}” silindi`, 'Geri al', () => act((nb) => M.updateList(nb, list.id, { deleted: false })));
+      actOn(list, (nb) => M.deleteList(nb, list.id));
+      toast(`“${list.title}” silindi`, 'Geri al', () => actOn(list, (nb) => M.updateList(nb, list.id, { deleted: false })));
     }));
   });
 }
 
 function swapOrder(a, b) {
-  act((nb) => {
+  actOn(a, (nb) => {
     const oa = a.order || 0, ob = b.order || 0;
     M.updateList(nb, a.id, { order: ob === oa ? ob + 0.5 : ob });
     M.updateList(nb, b.id, { order: oa });
@@ -954,14 +1454,15 @@ function waMenu(anchor, list) {
 }
 // Defteri gönder: listeleri seçip WhatsApp'a gönder / kopyala
 function sendMenu(anchor) {
-  const lists = M.liveLists(state.nb);
+  const lists = allLists();
   const hasContent = (l) => (l.type === 'note' ? (l.note || '').trim() : M.liveItems(l).some((i) => !i.done));
   const chosen = new Set(state.ui.sendPick?.length ? state.ui.sendPick.filter((id) => lists.some((l) => l.id === id)) : lists.filter(hasContent).map((l) => l.id));
   let withDone = !!state.ui.sendDone;
   const phone = state.settings.phone;
   const build = () => {
     const parts = lists.filter((l) => chosen.has(l.id)).map((l) => M.listToText(l, { withDone }));
-    return parts.length ? `📒 *${nbName()}*\n\n` + parts.join('\n\n') : '';
+    const title = state.books.length > 1 ? 'Ortak Defter' : nbName();
+    return parts.length ? `📒 *${title}*\n\n` + parts.join('\n\n') : '';
   };
   const remember = () => saveUi({ sendPick: [...chosen], sendDone: withDone });
   const go = (fn) => {
@@ -973,7 +1474,9 @@ function sendMenu(anchor) {
     p.append(h('div', { class: 'mh' }, 'Defteri gönder — listeleri seç'));
     const box = h('div', { class: 'pick' });
     const count = (l) => (l.type === 'note' ? 'not' : `${M.liveItems(l).filter((i) => !i.done).length} madde`);
+    let lastBook = null;
     for (const l of lists) {
+      if (state.books.length > 1 && l._nb !== lastBook) { lastBook = l._nb; box.append(h('div', { class: 'tpl-cat' }, bookName(bookOf(l)))); }
       const cb = h('input', { type: 'checkbox', checked: chosen.has(l.id), onchange: (e) => { e.target.checked ? chosen.add(l.id) : chosen.delete(l.id); } });
       box.append(h('label', { class: 'pick-row' }, cb,
         h('span', { class: 'pick-name' }, `${l.icon || (M.LIST_TYPES[l.type] || M.LIST_TYPES.todo).icon} ${l.title}`),
@@ -999,16 +1502,16 @@ function openWa(text, phone) {
   chrome.tabs.create({ url: M.whatsappUrl(text, phone) });
 }
 function wholeNotebookText() {
-  const parts = M.liveLists(state.nb)
+  const parts = allLists()
     .filter((l) => (l.type === 'note' ? (l.note || '').trim() : M.liveItems(l).length))
     .map(M.listToText);
-  return `📒 *${nbName()}*\n\n` + (parts.join('\n\n') || '(defter boş)');
+  return `📒 *${state.books.length > 1 ? 'Ortak Defter' : nbName()}*\n\n` + (parts.join('\n\n') || '(defter boş)');
 }
 
 // Aile üyeleri: daha önce eklenen ortak kullanıcılar (paylaşımı tek tıkla açabilmek için)
 function familyEmails() {
   const set = new Set(state.settings.family || []);
-  for (const e of Object.keys(state.nb?.people || {})) set.add(e);
+  for (const e of Object.keys(allPeople())) set.add(e);
   set.delete(me());
   return [...set].filter(Boolean);
 }
@@ -1021,7 +1524,7 @@ function rememberFamily(emails) {
 function shareLabel(n) {
   if (!n.ownedByMe) return `ortak · ${n.owner.split(' ')[0]} paylaştı 👥`;
   if (!n.shared) return 'yalnızca sen görüyorsun 🔒';
-  const names = familyEmails().map((e) => M.firstName(state.nb, e)).slice(0, 2).join(', ');
+  const names = familyEmails().map((e) => M.firstName({ people: allPeople() }, e)).slice(0, 2).join(', ');
   return 'ortak' + (names ? ` · ${names} ile` : '') + ' 👥';
 }
 async function setShared(n, on, btn) {
@@ -1031,10 +1534,17 @@ async function setShared(n, on, btn) {
       const fam = familyEmails();
       if (!fam.length) { closePopover(); openSettings('share'); toast('Önce eşinin e-postasını “Ortak kullanıcılar”a ekle'); return; }
       for (const e of fam) await D.addMember(n.id, e, '', false);
+      const folder = state.books.find((b) => b.id === n.id)?.nb?.links?.photoFolder?.url;
+      if (folder) for (const e of fam) await D.addMember(folder, e, '', false).catch(() => {});
     } else {
       const members = await D.listMembers(n.id);
       rememberFamily(members.filter((m) => m.role !== 'owner').map((m) => m.emailAddress));
       for (const m of members) if (m.role !== 'owner') await D.removeMember(n.id, m.id);
+      const folder = state.books.find((b) => b.id === n.id)?.nb?.links?.photoFolder?.url;
+      if (folder) {
+        const fm = await D.listMembers(folder).catch(() => []);
+        for (const m of fm) if (m.role !== 'owner') await D.removeMember(folder, m.id).catch(() => {});
+      }
     }
     state.settings = await M.setSettings({ notebooks: state.settings.notebooks.map((x) => (x.id === n.id ? { ...x, shared: on } : x)) });
     toast(on ? `👥 “${n.name}” artık ortak` : `🔒 “${n.name}” artık yalnızca senin`);
@@ -1058,7 +1568,12 @@ function notebookMenu(anchor) {
       const open = menuItem(h('span', { class: 'nb-row' },
         h('span', { class: 'nb-check' }, n.id === s.activeId ? '●' : ''),
         h('span', null, n.name, h('small', null, shareLabel(n)))),
-      () => { if (n.id !== s.activeId) S.switchNotebook(n.id); });
+      () => {
+        if (n.id !== s.activeId) M.setSettings({ activeId: n.id });
+        saveUi({ lastBook: n.id });
+        const sec = document.querySelector(`.book[data-book="${CSS.escape(n.id)}"]`);
+        if (sec) sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
       let toggle = null;
       if (n.ownedByMe) {
         toggle = h('button', {
@@ -1172,6 +1687,35 @@ function renderSettings() {
         class: L.size === id ? 'on' : '', onclick: () => saveLook({ size: id }),
       }, label))))));
 
+  // Hava durumu (yeni sekmede)
+  if (!WEB) {
+    const H = state.hava;
+    const q = h('input', { type: 'search', placeholder: 'Şehir ya da ilçe (ör. Kadıköy)', value: '', 'aria-label': 'Şehir' });
+    const results = h('div', { class: 'quick' });
+    w.append(h('section', { class: 'sec', dataset: { sec: 'hava' } },
+      h('h3', null, 'Hava durumu (yeni sekmede)'),
+      H?.name ? h('p', { class: 'muted' }, `Şu an: 📍 ${H.name}${H.admin ? ', ' + H.admin : ''}`) : h('p', { class: 'muted' }, 'Yeni sekmede saatin yanında hava durumu görünsün istiyorsan şehrini seç.'),
+      h('form', {
+        class: 'row', onsubmit: async (e) => {
+          e.preventDefault();
+          const name = q.value.trim();
+          if (!name) return;
+          results.textContent = 'Aranıyor…';
+          try {
+            const found = await geocode(name);
+            results.textContent = '';
+            if (!found.length) { results.textContent = 'Bulunamadı, başka bir yazım dene.'; return; }
+            for (const r of found) {
+              results.append(h('button', { type: 'button', onclick: () => saveHava({ name: r.name, admin: r.admin1 || r.country || '', lat: r.latitude, lon: r.longitude }) },
+                `📍 ${r.name}${r.admin1 ? ', ' + r.admin1 : ''}${r.country_code && r.country_code !== 'TR' ? ' (' + r.country + ')' : ''}`));
+            }
+          } catch (_) { results.textContent = 'Arama yapılamadı (internet bağlantısını kontrol et).'; }
+        },
+      }, q, h('button', { class: 'btn', type: 'submit' }, 'Ara')),
+      results,
+      H?.name ? h('button', { class: 'ghost', onclick: () => saveHava(null) }, 'Hava durumunu gösterme') : null));
+  }
+
   // Arka plan
   const B = state.bg;
   w.append(h('section', { class: 'sec', dataset: { sec: 'bg' } },
@@ -1246,6 +1790,8 @@ function renderSettings() {
             btn.disabled = true;
             try {
               await D.addMember(s.activeId, addr, `“${nbName()}” Ortak Defter’ine eklendin. Chrome’daki Ortak Defter eklentisinde bu hesapla giriş yapman yeterli.`);
+              const folder = state.nb?.links?.photoFolder?.url;
+              if (folder) await D.addMember(folder, addr, '', false).catch(() => {});
               state.invite = addr;
               rememberFamily([addr]);
               toast('Eklendi');
@@ -1479,7 +2025,12 @@ async function init() {
   $('#settings').addEventListener('click', (e) => { if (e.target === dlg()) dlg().close(); });
 
   if (location.hash === '#gorunum') { history.replaceState(null, '', location.pathname); openSettings('bg'); }
-  if (state.mode === 'tab') { tickClock(); setInterval(tickClock, 10_000); document.title = 'Yeni Sekme'; }
+  if (state.mode === 'tab') {
+    tickClock(); setInterval(tickClock, 10_000); document.title = 'Yeni Sekme';
+    state.hava = await loadHava();
+    loadWeather();
+    setInterval(() => loadWeather(), 30 * 60_000);
+  }
   if (state.mode === 'window') document.title = 'Ortak Defter';
 
   // Açılışta eşitle (arka plan işi devralır; pencere kapansa da biter)

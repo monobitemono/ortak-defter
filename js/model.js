@@ -76,11 +76,12 @@ export async function removeNotebook(id) {
 }
 
 // Etkin deftere bir değişiklik uygula (her zaman depodaki en güncel hali üzerinden)
-export async function mutate(fn) {
+export async function mutate(fn, id) {
   const s = await getSettings();
-  const nb = (await getNotebook(s.activeId)) || emptyNotebook();
+  const nbId = id || s.activeId;
+  const nb = (await getNotebook(nbId)) || emptyNotebook();
   fn(nb);
-  await saveNotebook(s.activeId, nb);
+  await saveNotebook(nbId, nb);
   try { chrome.runtime.sendMessage({ type: 'sync-soon' })?.catch?.(() => {}); } catch (_) { /* alıcı yok */ }
   return nb;
 }
@@ -212,6 +213,45 @@ export function updateItem(nb, listId, itemId, patch) {
 export function deleteItem(nb, listId, itemId) {
   updateItem(nb, listId, itemId, { deleted: true });
 }
+// Liste türünü değiştir: not ↔ yapılacak/alışveriş listesi
+export function convertList(nb, id, type) {
+  const l = findList(nb, id);
+  if (!l || l.type === type) return;
+  if (l.type === 'note') {
+    const lines = (l.note || '').split(/\r?\n/)
+      .map((s) => s.replace(/^\s*([-*•▫️✔️☐☑✓]|\d+[.)])\s*/u, '').trim()).filter(Boolean);
+    let o = Math.max(0, ...(l.items || []).filter((i) => !i.deleted).map((i) => i.order || 0));
+    for (const text of lines) l.items.push({ id: uid(), text, done: false, order: ++o, updatedAt: now(), createdAt: now() });
+    l.note = '';
+  } else if (type === 'note') {
+    const items = liveItems(l);
+    l.note = items.map((i) => (i.done ? '✓ ' : '') + i.text + (i.link ? ' ' + i.link : '')).join('\n');
+    const photos = items.flatMap((i) => i.photos || []);
+    if (photos.length) l.photos = [...(l.photos || []), ...photos];
+    for (const i of items) Object.assign(i, { deleted: true, updatedAt: now() });
+  }
+  Object.assign(l, { type, updatedAt: now() });
+}
+
+// Bir listeyi başka deftere taşımak için kopya (aynı kimlik) — eskisine silindi işareti konur
+export function cloneListInto(nb, list, order) {
+  const copy = JSON.parse(JSON.stringify(list));
+  Object.assign(copy, { deleted: false, order, updatedAt: now() });
+  for (const i of copy.items || []) i.updatedAt = now();
+  const idx = nb.lists.findIndex((l) => l.id === list.id);
+  if (idx >= 0) nb.lists[idx] = copy; else nb.lists.push(copy);
+}
+export function insertItemCopy(nb, listId, item) {
+  const l = findList(nb, listId);
+  if (!l) return;
+  const maxOrder = Math.max(0, ...(l.items || []).filter((i) => !i.deleted).map((i) => i.order || 0));
+  const copy = { ...JSON.parse(JSON.stringify(item)), deleted: false, order: maxOrder + 1, updatedAt: now() };
+  const idx = l.items.findIndex((i) => i.id === item.id);
+  if (idx >= 0) l.items[idx] = copy; else l.items.push(copy);
+}
+
+export const MARKERS = { check: '☑', number: '1.', bullet: '•', dash: '–' };
+
 // Maddeyi başka listeye taşı (aynı kimlikle; eski yerinde silindi işareti kalır, böylece eşitleme doğru birleşir)
 export function moveItem(nb, fromId, itemId, toId) {
   const from = findList(nb, fromId), to = findList(nb, toId);
@@ -303,7 +343,9 @@ export function listToText(list, opts = {}) {
     const items = liveItems(list);
     const open = items.filter((i) => !i.done);
     const done = items.filter((i) => i.done);
-    for (const i of open) lines.push(`▫️ ${i.text}${i.link ? ' — ' + i.link : ''}`);
+    const mk = list.marker || 'check';
+    const pre = (n) => (mk === 'number' ? `${n}.` : mk === 'bullet' ? '•' : mk === 'dash' ? '-' : '▫️');
+    open.forEach((i, n) => lines.push(`${pre(n + 1)} ${i.text}${i.link ? ' — ' + i.link : ''}`));
     if (opts.withDone !== false) for (const i of done) lines.push(`✔️ ~${i.text}~`);
     if (!items.length) lines.push('(boş liste)');
     else if (!open.length && opts.withDone === false) lines.push('(hepsi tamamlandı ✔️)');
